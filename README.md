@@ -2,9 +2,15 @@
 
 SpotLite is a lightweight launcher for Windows, inspired by macOS Spotlight. Press **AltGr + Space**, type the name of an app, file, or folder, and press **Enter** to open it.
 
-## Using SpotLite
+## Download and run
 
-Start `SpotLite.exe` once. It adds a magnifying glass icon to the Windows notification area and waits for the keyboard shortcut in the background.
+1. [Download SpotLite.exe for Windows x64](https://github.com/maehrfelix/SpotLite/releases/latest/download/SpotLite.exe).
+2. Save the file in a permanent folder and double-click it. SpotLite adds a magnifying glass to the notification area.
+3. Press **AltGr + Space** (or **Ctrl + Alt + Space**) and try `vsc` for Visual Studio Code or `125*4+32` for a calculation.
+
+To update, right-click the notification area icon, choose **Quit**, replace the executable in the same folder and start it again. Your settings and favorites are stored in your Windows account.
+
+## Using SpotLite
 
 | Action | Shortcut |
 | --- | --- |
