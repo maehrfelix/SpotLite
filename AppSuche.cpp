@@ -12,6 +12,7 @@
 #include <memory>
 #include <cwctype>
 #include <atomic>
+#include "Media.h"
 #pragma comment(lib,"user32")
 #pragma comment(lib,"gdi32")
 #pragma comment(lib,"shell32")
@@ -77,6 +78,8 @@ bool saveLanguage(int index) {
     return RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Language",REG_SZ,code,
         static_cast<DWORD>((wcslen(code)+1)*sizeof(wchar_t)))==ERROR_SUCCESS;
 }
+#include "Options.h"
+#include "Calculator.h"
 constexpr UINT trayEvent = WM_APP + 1, readyEvent = WM_APP + 2;
 constexpr UINT iconEvent = WM_APP + 3;
 DWORD loaderId;
@@ -104,6 +107,7 @@ struct Entry {
     bool directory=false;
     std::unique_ptr<ITEMIDLIST,FreeShell> id;
     int rank = 0;
+    DWORD uses=0;
 };
 
 wstring normalize(wstring s) {
@@ -312,9 +316,24 @@ void rememberSearch(const wstring& text) {
 }
 
 std::vector<Entry*> matches;
-wstring query;
-int firstRow() { return std::max(0,selected-pageSize+1); }
-int rowCount() { return std::min(pageSize,static_cast<int>(matches.size())); }
+wstring query,aliasTarget,webTerm;
+bool launcher=false,preview=false,clipMode=false;
+unsigned mediaVersion=0;
+std::unique_ptr<MediaResult> media;
+Entry action;
+Catalog clips;
+constexpr int gridSize=12;
+int firstRow() { return launcher ? selected/gridSize*gridSize : std::max(0,selected-pageSize+1); }
+int rowCount() { return std::min(launcher?gridSize:pageSize,static_cast<int>(matches.size())-firstRow()); }
+const wchar_t* gridTitle() {
+    return personal::pins.empty() ? tr(L"Apps",L"Apps",L"Applications",L"Aplicaciones") :
+        tr(L"Favorites",L"Favoriten",L"Favoris",L"Favoritos");
+}
+void replaceText(const wstring& value) {
+    SetWindowTextW(edit,value.c_str());
+    SendMessageW(edit,EM_SETSEL,value.size(),value.size());
+    SetFocus(edit);
+}
 
 void launch(HWND window) {
     if (showingHistory) {
@@ -324,6 +343,13 @@ void launch(HWND window) {
             SendMessageW(edit,EM_SETSEL,text.size(),text.size());
             SetFocus(edit);
         }
+        return;
+    }
+    if (!matches.empty() && (clipMode || matches[selected]==&action)) {
+        if (!webTerm.empty()) {
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(window,L"open",googleUrl(webTerm).c_str(),nullptr,nullptr,SW_SHOW))<=32) return;
+        } else if (!copyText(window,matches[selected]->name)) return;
+        DestroyWindow(window);
         return;
     }
     if (matches.empty() || (loading && selected==0 && query.size()<=4 && !matches[0]->id)) {
@@ -344,8 +370,10 @@ void launch(HWND window) {
         info.lpVerb=L"open";
     }
     info.nShow = SW_SHOWNORMAL;
-    if (ShellExecuteExW(&info))
+    if (ShellExecuteExW(&info)) {
+        if (target.id) personal::used(target.name);
         rememberSearch(query);
+    }
     else
         MessageBoxW(nullptr,strings().launchError,matches[selected]->name.c_str(),MB_ICONWARNING);
     DestroyWindow(window);
@@ -354,12 +382,16 @@ void launch(HWND window) {
 void announceSelection(HWND window) {
     wstring title = L"SpotLite";
     if (showingHistory) title += L" – " + wstring(historyText[languageIndex].title);
-    if (!matches.empty()) title += L" – " + matches[selected]->name;
+    if (launcher) title += L" – " + wstring(gridTitle());
+    if (preview) title += L" – Preview";
+    if (!matches.empty() && !clipMode) title += L" – " + matches[selected]->name;
     SetWindowTextW(window,title.c_str());
 }
 
 void refreshIcons();
+#include "SearchModes.h"
 void update(HWND window, bool preserveSelection=false) {
+    if (preview && preserveSelection) return;
     wstring previousName,previousParent;
     if (preserveSelection && selected>0 && !matches.empty()) {
         previousName=matches[selected]->name;
@@ -368,31 +400,23 @@ void update(HWND window, bool preserveSelection=false) {
     wchar_t text[130]{};
     GetWindowTextW(edit,text,130);
     query = text;
-    if (!showingHistory || history.empty()) selected=0;
-    else selected=std::min(selected,static_cast<int>(history.size())-1);
+    if (showingHistory && !history.empty()) selected=std::min(selected,static_cast<int>(history.size())-1);
+    else if (!launcher || !preserveSelection) selected=0;
     hover = -1;
     matches.clear();
     int height = px(74);
-    if (showingHistory) {
+    webTerm.clear();
+    if (!aliasTarget.empty()) {
+        height+=px(52);
+    } else if (launcher) {
+        gridEntries();
+        selected=std::min(selected,std::max(0,int(matches.size())-1));
+        height+=px(92)*std::max(1,(rowCount()+3)/4)+px(44);
+    } else if (showingHistory) {
         for (auto& item:history) matches.push_back(&item);
         height+=px(49)*std::max(1,rowCount())+px(10);
     } else if (!query.empty()) {
-        auto normalized=normalize(query);
-        auto key = compact(normalized);
-        if (!key.empty()) {
-            for (auto& app : apps) {
-                app.rank = score(app,normalized,key);
-                if (app.rank < 100) matches.push_back(&app);
-            }
-        }
-        files::search(query);
-        for (auto& file:files::results) matches.push_back(&file);
-        std::sort(matches.begin(),matches.end(),[](Entry* a,Entry* b) {
-            if (a->rank != b->rank) return a->rank < b->rank;
-            if (bool(a->id)!=bool(b->id)) return bool(a->id);
-            if (a->name.size() != b->name.size()) return a->name.size() < b->name.size();
-            return a->name < b->name;
-        });
+        findEntries(window);
         if (!previousName.empty()) {
             for (size_t i=0; i<matches.size(); ++i)
                 if (matches[i]->name==previousName && matches[i]->parent==previousParent) {
@@ -402,6 +426,7 @@ void update(HWND window, bool preserveSelection=false) {
         }
         height += px(49)*std::max(1,rowCount()) + px(10);
     }
+    if (preview) height=px(420);
     announceSelection(window);
     refreshIcons();
     SetWindowPos(window,nullptr,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
@@ -421,6 +446,8 @@ LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM data) {
         RECT area;
         SendMessageW(h,EM_GETRECT,0,reinterpret_cast<LPARAM>(&area));
         auto prompt=showingHistory ? historyText[languageIndex].title : strings().search;
+        if (launcher) prompt=gridTitle();
+        if (!aliasTarget.empty()) prompt=tr(L"Shortcut",L"Kürzel",L"Alias",L"Alias");
         TextOutW(dc,area.left+px(2),area.top,prompt,static_cast<int>(wcslen(prompt)));
         SelectObject(dc,old);
         ReleaseDC(h,dc);
@@ -428,6 +455,7 @@ LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM data) {
         return 0;
     }
     if (msg == WM_KEYDOWN) {
+        if (modeKey(window,key,data)) return 0;
         if (key==VK_UP && !showingHistory && !GetWindowTextLengthW(h)) {
             readHistory();
             showingHistory=true;
@@ -456,7 +484,11 @@ LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM data) {
             return 0;
         }
     }
-    if (msg==WM_CHAR && (key==VK_RETURN || key==VK_ESCAPE)) return 0;
+    if (msg==WM_CHAR && key==VK_SPACE && suppressSpace) { suppressSpace=false; return 0; }
+    if (msg==WM_CHAR && (key==VK_RETURN || key==VK_ESCAPE || key==4 || key==11 || (key==22 && clipShortcut))) {
+        clipShortcut=false;
+        return 0;
+    }
     return CallWindowProcW(editProc,h,msg,key,data);
 }
 
@@ -485,12 +517,12 @@ struct VisibleIcon {
     }
     ~VisibleIcon() { if (icon) DestroyIcon(icon); }
 };
-VisibleIcon icons[pageSize];
+VisibleIcon icons[gridSize];
 
 void refreshIcons() {
     if (!iconsReady) return;
     unsigned version=++generation;
-    if (showingHistory) return;
+    if (showingHistory || clipMode || preview || (!matches.empty() && matches[0]==&action)) return;
     for (int i=0; i<rowCount(); ++i) {
         if (icons[i].icon) DestroyIcon(icons[i].icon);
         icons[i].icon=nullptr;
@@ -509,6 +541,7 @@ void refreshIcons() {
     }
 }
 
+#include "PanelViews.h"
 void paint(HWND window) {
     PAINTSTRUCT ps;
     HDC target = BeginPaint(window,&ps);
@@ -522,7 +555,14 @@ void paint(HWND window) {
     SetTextColor(dc,RGB(242,242,242));
     magnifier(dc,px(23),px(25),px(23));
     label(dc,smallFont,L"Esc",{width-px(65),0,width-px(15),px(74)},DT_CENTER);
-    if (showingHistory && matches.empty()) {
+    if (!aliasTarget.empty()) {
+        wstring caption=aliasTarget+L"  ·  Enter ↵";
+        label(dc,normalFont,caption.c_str(),{px(24),px(74),width-px(24),px(115)});
+    } else if (clipMode && matches.empty()) {
+        auto hint=!media ? L"…" : media->historyEnabled ? strings().noResults :
+            tr(L"Enable clipboard history with Win+V",L"Zwischenablageverlauf mit Win+V aktivieren",L"Activer l’historique avec Win+V",L"Activa el historial con Win+V");
+        label(dc,normalFont,hint,{px(24),px(74),width-px(24),px(120)});
+    } else if (showingHistory && matches.empty()) {
         label(dc,normalFont,historyText[languageIndex].empty,{px(24),px(74),width-px(24),px(120)});
     } else if (!query.empty() && matches.empty()) {
         auto status = loading ? strings().loading : apps.empty() ? strings().unavailable : strings().noResults;
@@ -530,7 +570,9 @@ void paint(HWND window) {
     }
     SelectObject(dc,GetStockObject(NULL_PEN));
     SelectObject(dc,GetStockObject(DC_BRUSH));
-    for (int i=0; i<rowCount(); ++i) {
+    if (preview) drawPreview(dc);
+    else if (launcher) drawGrid(dc);
+    else for (int i=0; i<rowCount(); ++i) {
         int index = firstRow()+i;
         int y = px(74)+i*px(49);
         auto app = matches[index];
@@ -545,11 +587,18 @@ void paint(HWND window) {
                 label(dc,smallFont,historyText[languageIndex].repeat,{width-px(132),y,width-px(24),y+px(49)},DT_RIGHT);
             continue;
         }
+        if (clipMode || app==&action) {
+            auto verb=webTerm.empty() ? tr(L"Copy  ↵",L"Kopieren  ↵",L"Copier  ↵",L"Copiar  ↵") : strings().open;
+            label(dc,normalFont,app->name.c_str(),{px(24),y,width-px(130),y+px(49)});
+            if (index==selected) label(dc,smallFont,verb,{width-px(130),y,width-px(24),y+px(49)},DT_RIGHT);
+            continue;
+        }
         if (index==selected)
             label(dc,smallFont,strings().open,{width-px(110),y,width-px(24),y+px(49)},DT_RIGHT);
         icons[i].draw(dc,y+(px(49)-px(32))/2);
         int right=width-px(index==selected?120:24);
-        label(dc,normalFont,app->name.c_str(),{px(70),y,right,y+px(app->id?49:28)});
+        auto caption=app->id && personal::pinned(app->name) ? L"★  "+app->name : app->name;
+        label(dc,normalFont,caption.c_str(),{px(70),y,right,y+px(app->id?49:28)});
         if (!app->id) {
             RECT line{px(70),y+px(25),right,y+px(46)};
             SetTextColor(dc,RGB(211,211,211));
@@ -568,6 +617,12 @@ void paint(HWND window) {
 int hit(LPARAM data) {
     int y = GET_Y_LPARAM(data)-px(74);
     int x = GET_X_LPARAM(data);
+    if (preview) return -1;
+    if (launcher) {
+        if (x<px(10) || x>=px(10)+4*gridCell() || y<0) return -1;
+        int cell=4*(y/px(92))+(x-px(10))/gridCell();
+        return cell<rowCount()?firstRow()+cell:-1;
+    }
     if (x<px(10) || x>=width-px(10) || y<0 || y>=rowCount()*px(49)) return -1;
     return firstRow()+y/px(49);
 }
@@ -588,12 +643,40 @@ LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
     }
     case WM_COMMAND:
         if (HIWORD(w)==EN_CHANGE) {
+            launcher=false;
+            preview=false;
+            wchar_t prefix[6]{};
+            GetWindowTextW(edit,prefix,6);
+            if (_wcsicmp(prefix,L"clip:")!=0 || !aliasTarget.empty()) {
+                clipMode=false;
+                media.reset();
+                ++mediaVersion;
+                matches.clear();
+                clips.clear();
+            }
             showingHistory=false;
             pending=false;
             InvalidateRect(edit,nullptr,TRUE);
             update(window);
         }
         return 0;
+    case mediaReady: {
+        std::unique_ptr<MediaResult> result(reinterpret_cast<MediaResult*>(l));
+        if (result->version!=mediaVersion) return 0;
+        media=std::move(result);
+        if (media->clipboard) {
+            matches.clear();
+            clips.clear();
+            for (auto& text:media->texts) {
+                Entry item;
+                item.name=std::move(text);
+                clips.push_back(std::move(item));
+            }
+            update(window,false);
+        }
+        InvalidateRect(window,nullptr,FALSE);
+        return 0;
+    }
     case queueReady:
         iconsReady=true;
         refreshIcons();
@@ -654,6 +737,7 @@ HFONT font(int size) {
 }
 
 void showPanel(HWND window) {
+    personal::read();
     files::reload();
     if (cacheHandle) cache=static_cast<Cache*>(MapViewOfFile(cacheHandle,FILE_MAP_WRITE,0,0,sizeof(Cache)));
     apps=readCatalog();
@@ -665,7 +749,7 @@ void showPanel(HWND window) {
     RECT area = monitor.rcWork;
     SetWindowPos(window,nullptr,point.x,point.y,1,1,SWP_NOZORDER|SWP_NOACTIVATE);
     dpi = GetDpiForWindow(window);
-    width = std::min<int>(px(614),area.right-area.left);
+    width = std::min<int>(px(options::panelWidth()),area.right-area.left);
     int height = area.bottom-area.top;
     int top = area.top+std::max(0,std::min(height*26/100,height-px(430)));
     SetWindowPos(window,HWND_TOPMOST,(area.left+area.right-width)/2,top,width,px(74),SWP_NOACTIVATE);
@@ -679,7 +763,7 @@ void showPanel(HWND window) {
     SendMessageW(edit,EM_SETLIMITTEXT,128,0);
     editProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(inputProc)));
     update(window);
-    SetLayeredWindowAttributes(window,0,232,LWA_ALPHA);
+    SetLayeredWindowAttributes(window,0,static_cast<BYTE>(options::alpha()),LWA_ALPHA);
     ShowWindow(window,SW_SHOW);
     SetForegroundWindow(window);
     SetFocus(edit);
@@ -795,20 +879,22 @@ LRESULT CALLBACK hostProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
         for (int i=0; i<static_cast<int>(std::size(translations)); ++i)
             AppendMenuW(languages,MF_STRING|(i==languageIndex ? MF_CHECKED : 0),10+i,translations[i].name);
         AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(languages),strings().language);
+        options::addMenu(menu);
         AppendMenuW(menu,MF_STRING,2,strings().quit);
         SetForegroundWindow(window);
-        int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,nullptr);
+        int command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,nullptr);
         DestroyMenu(menu);
-        if (action==1) openSearch(false);
-        if (action==2) DestroyWindow(window);
-        if (action>=10 && action<10+static_cast<int>(std::size(translations))) changeLanguage(action-10);
+        if (command==1) openSearch(false);
+        if (command==2) DestroyWindow(window);
+        if (command>=10 && command<10+static_cast<int>(std::size(translations))) changeLanguage(command-10);
+        if (command>=20) options::choose(window,command);
         return 0;
     }
     if (msg==taskbarCreated && taskbarCreated) Shell_NotifyIconW(NIM_ADD,&tray);
     if (msg==WM_DESTROY) {
         Shell_NotifyIconW(NIM_DELETE,&tray);
         DestroyIcon(tray.hIcon);
-        UnregisterHotKey(window,1);
+        UnregisterHotKey(window,options::hotkeyId);
         HWND panel=FindWindowW(searchClass,nullptr);
         if (panel) PostMessageW(panel,WM_CLOSE,0,0);
         PostQuitMessage(0);
@@ -870,7 +956,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
         OleInitialize(nullptr);
         showPanel(window);
     } else {
-        if (!RegisterHotKey(window,1,MOD_NOREPEAT|MOD_CONTROL|MOD_ALT,VK_SPACE)) {
+        if (!options::bind(window,int(std::min(options::get(L"Shortcut"),4UL))) && !options::bind(window,0)) {
             MessageBoxW(nullptr,strings().hotkeyError,L"SpotLite",MB_ICONWARNING);
             return 1;
         }

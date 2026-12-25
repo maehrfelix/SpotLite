@@ -150,9 +150,9 @@ void reload() {
 }
 
 Catalog results;
-void search(wstring term) {
+void search(wstring term, const wstring& filter) {
     results.clear();
-    if (!data || term.empty()) return;
+    if (!data || (term.empty() && filter.empty())) return;
     CharLowerBuffW(term.data(),static_cast<DWORD>(term.size()));
     struct Hit { View parent,name; bool directory; int rank; };
     std::vector<Hit> hits;
@@ -171,6 +171,12 @@ void search(wstring term) {
         bool directory=data[i++]!=0;
         auto pos=key.find(term);
         if (pos==View::npos) continue;
+        if (filter==L"folder" && !directory) continue;
+        if (filter==L"file" && directory) continue;
+        if (!filter.empty() && filter!=L"folder" && filter!=L"file") {
+            auto dot=key.rfind(L'.');
+            if (directory || dot==View::npos || key.substr(dot+1)!=filter) continue;
+        }
         // Short queries usually target app aliases such as "vsc" or "math".
         int rank=key==term ? (term.size()<=4 ? 3 : 0) : pos==0 ? 4 : 6;
         auto better=[](const Hit& a,const Hit& b) {
