@@ -9,13 +9,21 @@ Start `SpotLite.exe` once. It adds a magnifying glass icon to the Windows notifi
 | Action | Shortcut |
 | --- | --- |
 | Open or close the search panel | AltGr + Space |
+| Show recent searches in an empty search box | Up |
 | Move through results | Up / Down |
 | Open the selected result | Enter |
+| Remove a selected search from history | Delete |
 | Dismiss the search panel | Esc |
 
 You can also click a result to launch it. Right-click the notification area icon to open the search, change the language, or quit SpotLite.
 
 SpotLite searches apps listed by Windows, including Microsoft Store apps. It matches full names, partial names, and initials. For example, `vsc` finds Visual Studio Code. The catalog refreshes when you open the panel after the cached list is more than two minutes old.
+
+## Recent searches
+
+Press **Up** in the empty search box to see your ten most recent searches, newest first. Use the arrow keys to select a term and press **Enter** to search again. Press **Enter** a second time to open the selected result. Typing starts a new search.
+
+SpotLite saves a term when you successfully open a result. Repeated terms move to the top. The history is stored locally in the current user's Windows registry under `HKCU\Software\SpotLite\RecentSearches`. Press **Delete** in the history list to remove the selected term.
 
 ## Find files and folders
 

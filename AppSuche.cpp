@@ -260,12 +260,72 @@ HFONT largeFont, normalFont, smallFont;
 HBRUSH background;
 constexpr COLORREF gray = RGB(51,51,51);
 Catalog apps;
+Catalog history;
+bool showingHistory=false;
+constexpr size_t historyLimit=10;
+struct HistoryText { const wchar_t *title, *empty, *repeat; };
+constexpr HistoryText historyText[] = {
+    {L"Recent searches",L"No recent searches yet",L"Search  ↵"},
+    {L"Letzte Suchen",L"Noch keine Suchen gespeichert",L"Suchen  ↵"},
+    {L"Recherches récentes",L"Aucune recherche récente",L"Rechercher  ↵"},
+    {L"Búsquedas recientes",L"No hay búsquedas recientes",L"Buscar  ↵"}
+};
+
+void readHistory() {
+    history.clear();
+    wchar_t buffer[historyLimit*129+2]{};
+    DWORD bytes=sizeof(buffer);
+    if (RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"RecentSearches",RRF_RT_REG_MULTI_SZ,
+                     nullptr,buffer,&bytes)!=ERROR_SUCCESS) return;
+    for (auto item=buffer; *item && history.size()<historyLimit; item+=wcslen(item)+1) {
+        Entry entry;
+        entry.name=item;
+        history.push_back(std::move(entry));
+    }
+}
+
+void saveHistory() {
+    if (history.empty()) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RecentSearches");
+        return;
+    }
+    wstring data;
+    for (const auto& entry:history) {
+        data+=entry.name;
+        data.push_back(L'\0');
+    }
+    RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RecentSearches",REG_MULTI_SZ,
+                    data.c_str(),static_cast<DWORD>((data.size()+1)*sizeof(wchar_t)));
+}
+
+void rememberSearch(const wstring& text) {
+    if (text.empty() || text.size()>128) return;
+    readHistory();
+    history.erase(std::remove_if(history.begin(),history.end(),[&](const Entry& entry) {
+        return _wcsicmp(entry.name.c_str(),text.c_str())==0;
+    }),history.end());
+    Entry latest;
+    latest.name=text;
+    history.insert(history.begin(),std::move(latest));
+    if (history.size()>historyLimit) history.pop_back();
+    saveHistory();
+}
+
 std::vector<Entry*> matches;
 wstring query;
 int firstRow() { return std::max(0,selected-pageSize+1); }
 int rowCount() { return std::min(pageSize,static_cast<int>(matches.size())); }
 
 void launch(HWND window) {
+    if (showingHistory) {
+        if (!matches.empty()) {
+            wstring text=matches[selected]->name;
+            SetWindowTextW(edit,text.c_str());
+            SendMessageW(edit,EM_SETSEL,text.size(),text.size());
+            SetFocus(edit);
+        }
+        return;
+    }
     if (matches.empty() || (loading && selected==0 && query.size()<=4 && !matches[0]->id)) {
         pending=loading && !query.empty();
         return;
@@ -284,13 +344,16 @@ void launch(HWND window) {
         info.lpVerb=L"open";
     }
     info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info))
+    if (ShellExecuteExW(&info))
+        rememberSearch(query);
+    else
         MessageBoxW(nullptr,strings().launchError,matches[selected]->name.c_str(),MB_ICONWARNING);
     DestroyWindow(window);
 }
 
 void announceSelection(HWND window) {
     wstring title = L"SpotLite";
+    if (showingHistory) title += L" – " + wstring(historyText[languageIndex].title);
     if (!matches.empty()) title += L" – " + matches[selected]->name;
     SetWindowTextW(window,title.c_str());
 }
@@ -305,11 +368,15 @@ void update(HWND window, bool preserveSelection=false) {
     wchar_t text[130]{};
     GetWindowTextW(edit,text,130);
     query = text;
-    selected = 0;
+    if (!showingHistory || history.empty()) selected=0;
+    else selected=std::min(selected,static_cast<int>(history.size())-1);
     hover = -1;
     matches.clear();
     int height = px(74);
-    if (!query.empty()) {
+    if (showingHistory) {
+        for (auto& item:history) matches.push_back(&item);
+        height+=px(49)*std::max(1,rowCount())+px(10);
+    } else if (!query.empty()) {
         auto normalized=normalize(query);
         auto key = compact(normalized);
         if (!key.empty()) {
@@ -353,7 +420,7 @@ LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM data) {
         SetTextColor(dc,RGB(222,222,222));
         RECT area;
         SendMessageW(h,EM_GETRECT,0,reinterpret_cast<LPARAM>(&area));
-        auto prompt=strings().search;
+        auto prompt=showingHistory ? historyText[languageIndex].title : strings().search;
         TextOutW(dc,area.left+px(2),area.top,prompt,static_cast<int>(wcslen(prompt)));
         SelectObject(dc,old);
         ReleaseDC(h,dc);
@@ -361,6 +428,21 @@ LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM data) {
         return 0;
     }
     if (msg == WM_KEYDOWN) {
+        if (key==VK_UP && !showingHistory && !GetWindowTextLengthW(h)) {
+            readHistory();
+            showingHistory=true;
+            selected=0;
+            InvalidateRect(h,nullptr,TRUE);
+            update(window);
+            return 0;
+        }
+        if (showingHistory && key==VK_DELETE && !history.empty()) {
+            matches.clear();
+            history.erase(history.begin()+selected);
+            saveHistory();
+            update(window);
+            return 0;
+        }
         if (key == VK_ESCAPE) { DestroyWindow(window); return 0; }
         if (key == VK_RETURN) { launch(window); return 0; }
         if ((key == VK_UP || key == VK_DOWN) && !matches.empty()) {
@@ -408,6 +490,7 @@ VisibleIcon icons[pageSize];
 void refreshIcons() {
     if (!iconsReady) return;
     unsigned version=++generation;
+    if (showingHistory) return;
     for (int i=0; i<rowCount(); ++i) {
         if (icons[i].icon) DestroyIcon(icons[i].icon);
         icons[i].icon=nullptr;
@@ -439,7 +522,9 @@ void paint(HWND window) {
     SetTextColor(dc,RGB(242,242,242));
     magnifier(dc,px(23),px(25),px(23));
     label(dc,smallFont,L"Esc",{width-px(65),0,width-px(15),px(74)},DT_CENTER);
-    if (!query.empty() && matches.empty()) {
+    if (showingHistory && matches.empty()) {
+        label(dc,normalFont,historyText[languageIndex].empty,{px(24),px(74),width-px(24),px(120)});
+    } else if (!query.empty() && matches.empty()) {
         auto status = loading ? strings().loading : apps.empty() ? strings().unavailable : strings().noResults;
         label(dc,normalFont,status,{px(24),px(74),width-px(24),px(120)});
     }
@@ -452,6 +537,13 @@ void paint(HWND window) {
         if (index==selected || index==hover) {
             SetDCBrushColor(dc,index==selected ? RGB(95,95,95) : RGB(72,72,72));
             RoundRect(dc,px(10),y,width-px(10),y+px(49),px(22),px(22));
+        }
+        if (showingHistory) {
+            label(dc,normalFont,L"↶",{px(24),y,px(56),y+px(49)},DT_CENTER);
+            label(dc,normalFont,app->name.c_str(),{px(70),y,width-px(135),y+px(49)});
+            if (index==selected)
+                label(dc,smallFont,historyText[languageIndex].repeat,{width-px(132),y,width-px(24),y+px(49)},DT_RIGHT);
+            continue;
         }
         if (index==selected)
             label(dc,smallFont,strings().open,{width-px(110),y,width-px(24),y+px(49)},DT_RIGHT);
@@ -496,6 +588,7 @@ LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
     }
     case WM_COMMAND:
         if (HIWORD(w)==EN_CHANGE) {
+            showingHistory=false;
             pending=false;
             InvalidateRect(edit,nullptr,TRUE);
             update(window);
