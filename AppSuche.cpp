@@ -83,6 +83,9 @@ bool saveLanguage(int index) {
 constexpr UINT trayEvent = WM_APP + 1, readyEvent = WM_APP + 2;
 constexpr UINT iconEvent = WM_APP + 3;
 DWORD loaderId;
+HANDLE loaderThread=nullptr;
+HANDLE instanceLock=nullptr;
+std::atomic<bool> closingPanel{false};
 bool loading = true, pending = false;
 constexpr UINT queueReady=WM_APP+4;
 bool iconsReady=false;
@@ -234,13 +237,17 @@ DWORD WINAPI loadApps(void* parameter) {
     bool refresh=loading || !cache || GetTickCount64()-cache->updated>120000;
     MSG msg;
     PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE);
+    if (closingPanel) {
+        CoUninitialize();
+        return 0;
+    }
     PostMessageW(static_cast<HWND>(parameter),queueReady,0,0);
     if (refresh) {
         enumerate(*list);
         if (PostMessageW(static_cast<HWND>(parameter),readyEvent,0,reinterpret_cast<LPARAM>(list.get())))
             list.release();
     }
-    while (GetMessageW(&msg,nullptr,0,0)>0) {
+    while (!closingPanel && GetMessageW(&msg,nullptr,0,0)>0) {
         if (msg.hwnd || msg.message!=iconEvent) {
             DispatchMessageW(&msg);
             continue;
@@ -630,7 +637,17 @@ int hit(LPARAM data) {
 LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
     switch (msg) {
     case WM_ACTIVATE:
-        if (LOWORD(w)==WA_INACTIVE && IsWindowVisible(window)) PostMessageW(window,WM_CLOSE,0,0);
+        // A temporary focus change during activation can resolve before the next message.
+        if (LOWORD(w)==WA_INACTIVE && IsWindowVisible(window))
+            SetTimer(window,1,120,nullptr);
+        else
+            KillTimer(window,1);
+        return 0;
+    case WM_TIMER:
+        if (w!=1) break;
+        KillTimer(window,1);
+        if (IsWindowVisible(window) && GetForegroundWindow()!=window)
+            DestroyWindow(window);
         return 0;
     case WM_SETFOCUS:
         if (edit) SetFocus(edit);
@@ -726,7 +743,16 @@ LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
         else SetFocus(edit);
         return 0;
     case WM_PAINT: paint(window); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        // A slow shell extension must not keep the next panel locked out.
+        closingPanel=true;
+        if (instanceLock) {
+            CloseHandle(instanceLock);
+            instanceLock=nullptr;
+        }
+        if (loaderThread) PostThreadMessageW(loaderId,WM_QUIT,0,0);
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(window,msg,w,l);
 }
@@ -767,9 +793,8 @@ void showPanel(HWND window) {
     ShowWindow(window,SW_SHOW);
     SetForegroundWindow(window);
     SetFocus(edit);
-    HANDLE worker=CreateThread(nullptr,0,loadApps,window,0,&loaderId);
-    if (worker) CloseHandle(worker);
-    else loading=false;
+    loaderThread=CreateThread(nullptr,0,loadApps,window,0,&loaderId);
+    if (!loaderThread) loading=false;
 }
 
 void openSearch(bool toggleExisting) {
@@ -925,10 +950,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
         CoUninitialize();
         return installed && SUCCEEDED(tasks) ? 0 : 1;
     }
-    HANDLE mutex = CreateMutexW(nullptr,FALSE,panel?L"Local\\AppSuche.Panel":L"Local\\AppSuche.Host");
-    if (!mutex) return 1;
+    instanceLock=CreateMutexW(nullptr,FALSE,panel?L"Local\\AppSuche.Panel":L"Local\\AppSuche.Host");
+    if (!instanceLock) return 1;
     if (GetLastError()==ERROR_ALREADY_EXISTS) {
-        CloseHandle(mutex);
+        CloseHandle(instanceLock);
         if (!panel) {
             if (HWND running=FindWindowW(hostClass,nullptr)) {
                 DWORD pid=0;
@@ -977,13 +1002,17 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
         if (open) openSearch(false);
     }
     MSG msg;
-    while (GetMessageW(&msg,nullptr,0,0)>0) {
+    while (!closingPanel && GetMessageW(&msg,nullptr,0,0)>0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (loaderThread) {
+        WaitForSingleObject(loaderThread,300);
+        CloseHandle(loaderThread);
+    }
+    if (instanceLock) CloseHandle(instanceLock);
     if (panel) OleUninitialize();
     if (cache) UnmapViewOfFile(cache);
     if (cacheHandle) CloseHandle(cacheHandle);
-    CloseHandle(mutex);
     return 0;
 }
