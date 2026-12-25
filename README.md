@@ -1,6 +1,6 @@
 # SpotLite
 
-SpotLite is a lightweight app launcher for Windows, inspired by macOS Spotlight. Press **AltGr + Space**, type an app name, and hit **Enter** to launch it.
+SpotLite is a lightweight launcher for Windows, inspired by macOS Spotlight. Press **AltGr + Space**, type the name of an app, file, or folder, and press **Enter** to open it.
 
 ## Using SpotLite
 
@@ -10,12 +10,20 @@ Start `SpotLite.exe` once. It adds a magnifying glass icon to the Windows notifi
 | --- | --- |
 | Open or close the search panel | AltGr + Space |
 | Move through results | Up / Down |
-| Launch the selected app | Enter |
+| Open the selected result | Enter |
 | Dismiss the search panel | Esc |
 
 You can also click a result to launch it. Right-click the notification area icon to open the search, change the language, or quit SpotLite.
 
 SpotLite searches apps listed by Windows, including Microsoft Store apps. It matches full names, partial names, and initials. For example, `vsc` finds Visual Studio Code. The catalog refreshes when you open the panel after the cached list is more than two minutes old.
+
+## Find files and folders
+
+Type all or part of a name, including the extension if you want to narrow the results. Each file and folder shows its parent path. Enter opens a folder in File Explorer or a file with its default Windows app. SpotLite shows up to 48 matching files and folders alongside your apps.
+
+SpotLite indexes names in your user profile's Desktop, Documents, Downloads, Pictures, Music, Movies, Videos and OneDrive folders. It skips hidden and system items, dot-prefixed entries, AppData, node_modules and directory links. Search uses names and paths only. The local index is stored in `%LOCALAPPDATA%\SpotLite\names-v1.bin`.
+
+The first index build runs in the background. Subsequent launches can use the existing index during a refresh. Opening the panel after a monitored name change or after 30 minutes triggers a refresh. New or renamed items may take a little time to appear.
 
 ## Pin to the taskbar
 
@@ -46,7 +54,7 @@ Windows will then launch SpotLite when you sign in.
 
 SpotLite is written in native C++ using Win32. The background process waits for the shortcut and starts a separate process for the search panel. Closing the panel releases the memory used by that process. The first search may take a moment while SpotLite reads the app list from Windows. Later searches reuse a cached catalog.
 
-On the development laptop, the background process used about **2.75 MiB of private working set** with the panel closed. Memory use can vary by system and while the panel is open.
+On the development laptop, the background process used about **2.8 MiB of private working set** with the panel closed. The separate index builder and search panel use additional memory while running.
 
 ## Build from source
 

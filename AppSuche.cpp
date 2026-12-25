@@ -33,19 +33,19 @@ struct Translation {
         *noResults, *open, *launchError, *hotkeyError;
 };
 constexpr Translation translations[] = {
-    {L"en", L"English", L"Search apps", L"Language", L"Quit", L"Loading apps…",
-     L"App list unavailable", L"No matching apps", L"Open  ↵", L"Could not open the app.",
+    {L"en", L"English", L"Search apps, files and folders", L"Language", L"Quit", L"Searching…",
+     L"App list unavailable", L"No results", L"Open  ↵", L"Could not open this item.",
      L"AltGr + Space is already in use."},
-    {L"de", L"Deutsch", L"Apps suchen", L"Sprache", L"Beenden", L"Apps werden geladen …",
-     L"App-Liste nicht verfügbar", L"Keine passende App gefunden", L"Öffnen  ↵",
-     L"Die App konnte nicht geöffnet werden.", L"AltGr + Leertaste ist bereits belegt."},
-    {L"fr", L"Français", L"Rechercher des applications", L"Langue", L"Quitter",
+    {L"de", L"Deutsch", L"Apps, Dateien und Ordner suchen", L"Sprache", L"Beenden", L"Suche läuft …",
+     L"App-Liste nicht verfügbar", L"Keine Treffer", L"Öffnen  ↵",
+     L"Das Element konnte nicht geöffnet werden.", L"AltGr + Leertaste ist bereits belegt."},
+    {L"fr", L"Français", L"Rechercher des apps et fichiers", L"Langue", L"Quitter",
      L"Chargement des applications…", L"Liste des applications indisponible",
-     L"Aucune application trouvée", L"Ouvrir  ↵", L"Impossible d’ouvrir l’application.",
+     L"Aucun résultat", L"Ouvrir  ↵", L"Impossible d’ouvrir cet élément.",
      L"AltGr + Espace est déjà utilisé."},
-    {L"es", L"Español", L"Buscar aplicaciones", L"Idioma", L"Salir",
+    {L"es", L"Español", L"Buscar apps, archivos y carpetas", L"Idioma", L"Salir",
      L"Cargando aplicaciones…", L"Lista de aplicaciones no disponible",
-     L"No se encontraron aplicaciones", L"Abrir  ↵", L"No se pudo abrir la aplicación.",
+     L"Sin resultados", L"Abrir  ↵", L"No se pudo abrir el elemento.",
      L"AltGr + Espacio ya está en uso."},
 };
 int languageIndex = 0;
@@ -100,7 +100,8 @@ struct FreeShell {
     void operator()(void* p) const { CoTaskMemFree(p); }
 };
 struct Entry {
-    wstring name, search, compact, initials;
+    wstring name, search, compact, initials, parent;
+    bool directory=false;
     std::unique_ptr<ITEMIDLIST,FreeShell> id;
     int rank = 0;
 };
@@ -138,6 +139,7 @@ int score(const Entry& app, const wstring& query, const wstring& key) {
 
 // Only plain names and absolute PIDLs cross the apartment boundary.
 using Catalog = std::vector<Entry>;
+#include "FileIndex.h"
 // The host keeps only a handle. Only the short-lived panel maps the catalog.
 HANDLE cacheHandle;
 constexpr DWORD cacheCapacity = 1024*1024;
@@ -264,12 +266,23 @@ int firstRow() { return std::max(0,selected-pageSize+1); }
 int rowCount() { return std::min(pageSize,static_cast<int>(matches.size())); }
 
 void launch(HWND window) {
-    if (loading) { pending = !query.empty(); return; }
-    if (matches.empty()) return;
+    if (matches.empty() || (loading && selected==0 && query.size()<=4 && !matches[0]->id)) {
+        pending=loading && !query.empty();
+        return;
+    }
+    auto& target=*matches[selected];
     ShowWindow(window,SW_HIDE);
     SHELLEXECUTEINFOW info{sizeof(info)};
-    info.fMask = SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    info.lpIDList = matches[selected]->id.get();
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    wstring path;
+    if (target.id) {
+        info.fMask |= SEE_MASK_IDLIST;
+        info.lpIDList=target.id.get();
+    } else {
+        path=target.parent+L"\\"+target.name;
+        info.lpFile=path.c_str();
+        info.lpVerb=L"open";
+    }
     info.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&info))
         MessageBoxW(nullptr,strings().launchError,matches[selected]->name.c_str(),MB_ICONWARNING);
@@ -283,25 +296,43 @@ void announceSelection(HWND window) {
 }
 
 void refreshIcons();
-void update(HWND window) {
+void update(HWND window, bool preserveSelection=false) {
+    wstring previousName,previousParent;
+    if (preserveSelection && selected>0 && !matches.empty()) {
+        previousName=matches[selected]->name;
+        previousParent=matches[selected]->parent;
+    }
     wchar_t text[130]{};
     GetWindowTextW(edit,text,130);
-    query = normalize(text);
+    query = text;
     selected = 0;
     hover = -1;
     matches.clear();
     int height = px(74);
     if (!query.empty()) {
-        auto key = compact(query);
-        for (auto& app : apps) {
-            app.rank = score(app,query,key);
-            if (app.rank < 100) matches.push_back(&app);
+        auto normalized=normalize(query);
+        auto key = compact(normalized);
+        if (!key.empty()) {
+            for (auto& app : apps) {
+                app.rank = score(app,normalized,key);
+                if (app.rank < 100) matches.push_back(&app);
+            }
         }
+        files::search(query);
+        for (auto& file:files::results) matches.push_back(&file);
         std::sort(matches.begin(),matches.end(),[](Entry* a,Entry* b) {
             if (a->rank != b->rank) return a->rank < b->rank;
+            if (bool(a->id)!=bool(b->id)) return bool(a->id);
             if (a->name.size() != b->name.size()) return a->name.size() < b->name.size();
             return a->name < b->name;
         });
+        if (!previousName.empty()) {
+            for (size_t i=0; i<matches.size(); ++i)
+                if (matches[i]->name==previousName && matches[i]->parent==previousParent) {
+                    selected=static_cast<int>(i);
+                    break;
+                }
+        }
         height += px(49)*std::max(1,rowCount()) + px(10);
     }
     announceSelection(window);
@@ -380,7 +411,15 @@ void refreshIcons() {
     for (int i=0; i<rowCount(); ++i) {
         if (icons[i].icon) DestroyIcon(icons[i].icon);
         icons[i].icon=nullptr;
-        auto id=ILCloneFull(matches[firstRow()+i]->id.get());
+        auto entry=matches[firstRow()+i];
+        if (!entry->id) {
+            SHFILEINFOW info{};
+            SHGetFileInfoW(entry->name.c_str(),entry->directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL,
+                           &info,sizeof(info),SHGFI_ICON|SHGFI_USEFILEATTRIBUTES);
+            icons[i].icon=info.hIcon;
+            continue;
+        }
+        auto id=ILCloneFull(entry->id.get());
         if (!id) continue;
         auto request=new IconRequest{version,i,id};
         if (!PostThreadMessageW(loaderId,iconEvent,0,reinterpret_cast<LPARAM>(request))) delete request;
@@ -417,7 +456,15 @@ void paint(HWND window) {
         if (index==selected)
             label(dc,smallFont,strings().open,{width-px(110),y,width-px(24),y+px(49)},DT_RIGHT);
         icons[i].draw(dc,y+(px(49)-px(32))/2);
-        label(dc,normalFont,app->name.c_str(),{px(70),y,width-px(index==selected?120:24),y+px(49)});
+        int right=width-px(index==selected?120:24);
+        label(dc,normalFont,app->name.c_str(),{px(70),y,right,y+px(app->id?49:28)});
+        if (!app->id) {
+            RECT line{px(70),y+px(25),right,y+px(46)};
+            SetTextColor(dc,RGB(211,211,211));
+            SelectObject(dc,smallFont);
+            DrawTextW(dc,app->parent.c_str(),-1,&line,DT_SINGLELINE|DT_VCENTER|DT_PATH_ELLIPSIS|DT_NOPREFIX);
+            SetTextColor(dc,RGB(242,242,242));
+        }
     }
     BitBlt(target,0,0,width,client.bottom,dc,0,0,SRCCOPY);
     SelectObject(dc,previous);
@@ -457,6 +504,7 @@ LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
     case queueReady:
         iconsReady=true;
         refreshIcons();
+        InvalidateRect(window,nullptr,FALSE);
         return 0;
     case iconEvent: {
         std::unique_ptr<IconRequest> request(reinterpret_cast<IconRequest*>(l));
@@ -467,14 +515,19 @@ LRESULT CALLBACK panelProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
         }
         return 0;
     }
+    case files::refreshed:
+        files::reload();
+        update(window,true);
+        if (pending) launch(window);
+        return 0;
     case readyEvent: {
         std::unique_ptr<Catalog> list(reinterpret_cast<Catalog*>(l));
         if (!list->empty()) {
             storeCatalog(*list);
-            apps = std::move(*list);
+            apps.swap(*list);
         }
         loading = false;
-        update(window);
+        update(window,true);
         if (pending) launch(window);
         return 0;
     }
@@ -508,6 +561,7 @@ HFONT font(int size) {
 }
 
 void showPanel(HWND window) {
+    files::reload();
     if (cacheHandle) cache=static_cast<Cache*>(MapViewOfFile(cacheHandle,FILE_MAP_WRITE,0,0,sizeof(Cache)));
     apps=readCatalog();
     loading=apps.empty();
@@ -548,6 +602,7 @@ void openSearch(bool toggleExisting) {
         else SetForegroundWindow(panel);
         return;
     }
+    files::refreshIfNeeded();
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr,path,MAX_PATH);
     wstring command = L"\"" + wstring(path) + L"\" /search " + std::to_wstring(reinterpret_cast<UINT_PTR>(cacheHandle));
@@ -670,6 +725,11 @@ LRESULT CALLBACK hostProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
+    if (wcscmp(args,L"/index")==0) {
+        HANDLE lock=CreateMutexW(nullptr,FALSE,L"Local\\SpotLite.IndexBuilder");
+        if (!lock || GetLastError()==ERROR_ALREADY_EXISTS) return 1;
+        return files::build();
+    }
     bool panel = wcsncmp(args,L"/search",7)==0;
     bool open = wcscmp(args,L"/open")==0;
     languageIndex=loadLanguage();
@@ -707,6 +767,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
     cls.lpszClassName=panel?searchClass:hostClass;
     cls.lpfnWndProc=panel?panelProc:hostProc;
     cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
     if (!RegisterClassW(&cls)) return 1;
     HWND window=CreateWindowExW(WS_EX_TOOLWINDOW|(panel?WS_EX_LAYERED:0),cls.lpszClassName,
         L"SpotLite",WS_POPUP|WS_CLIPCHILDREN,0,0,0,0,nullptr,nullptr,instance,nullptr);
@@ -732,6 +793,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
             GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0));
         wcscpy_s(tray.szTip,L"SpotLite");
         Shell_NotifyIconW(NIM_ADD,&tray);
+        files::watch();
+        files::refreshIfNeeded();
         if (open) openSearch(false);
     }
     MSG msg;
